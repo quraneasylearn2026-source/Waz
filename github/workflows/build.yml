@@ -1,0 +1,436 @@
+name: Build APK
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Create project files
+        run: |
+          mkdir -p app/src/main/java/com/my/waz
+          cat > settings.gradle <<'ENDOFFILE'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "WazApp"
+          include ':app'
+          ENDOFFILE
+          cat > build.gradle <<'ENDOFFILE'
+          plugins { id 'com.android.application' version '8.5.2' apply false }
+          ENDOFFILE
+          cat > app/build.gradle <<'ENDOFFILE'
+          plugins { id 'com.android.application' }
+          android {
+              namespace 'com.my.waz'
+              compileSdk 34
+              defaultConfig {
+                  applicationId "com.my.waz"
+                  minSdk 24
+                  targetSdk 34
+                  versionCode 1
+                  versionName "1.0"
+              }
+              compileOptions { encoding 'UTF-8' }
+          }
+          ENDOFFILE
+          cat > app/src/main/AndroidManifest.xml <<'ENDOFFILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.WAKE_LOCK" />
+              <application android:label="ওয়াজ সংগ্রহ" android:theme="@android:style/Theme.Material.Light">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <activity android:name=".PlayerActivity"
+                      android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden" />
+              </application>
+          </manifest>
+          ENDOFFILE
+          cat > app/src/main/java/com/my/waz/MainActivity.java <<'ENDOFFILE'
+          package com.my.waz;
+
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.database.Cursor;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.provider.DocumentsContract;
+          import android.text.Editable;
+          import android.text.TextWatcher;
+          import android.widget.*;
+          import java.util.*;
+
+          public class MainActivity extends Activity {
+              static class Item {
+                  String topic, name, uri;
+                  boolean video;
+              }
+
+              private static final String FAV = "\u2605 পছন্দের তালিকা";
+              private final List<Item> all = new ArrayList<>();
+              private final List<Item> shown = new ArrayList<>();
+              private final List<String> rows = new ArrayList<>();
+              private ArrayAdapter<String> adapter;
+              private SharedPreferences prefs;
+              private EditText search;
+              private TextView title;
+              private String topic = null;
+
+              @Override
+              protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  prefs = getSharedPreferences("waz", MODE_PRIVATE);
+                  LinearLayout root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setPadding(24, 24, 24, 24);
+
+                  Button pick = new Button(this);
+                  pick.setText("Waz ফোল্ডার বাছাই করুন");
+                  pick.setOnClickListener(v -> startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), 1));
+                  search = new EditText(this);
+                  search.setHint("খুঁজুন...");
+                  search.setSingleLine(true);
+                  title = new TextView(this);
+                  title.setTextSize(20);
+                  ListView list = new ListView(this);
+                  adapter = new ArrayAdapter<>(this, android.R.layout.simple_list_item_1, rows);
+                  list.setAdapter(adapter);
+                  root.addView(pick);
+                  root.addView(search);
+                  root.addView(title);
+                  root.addView(list);
+                  setContentView(root);
+
+                  search.addTextChangedListener(new TextWatcher() {
+                      public void beforeTextChanged(CharSequence s, int a, int c, int d) {}
+                      public void onTextChanged(CharSequence s, int a, int c, int d) { show(); }
+                      public void afterTextChanged(Editable e) {}
+                  });
+                  list.setOnItemClickListener((p, v, pos, id) -> {
+                      if (topic == null && query().isEmpty()) {
+                          topic = rows.get(pos);
+                          show();
+                      } else {
+                          Item it = shown.get(pos);
+                          Intent i = new Intent(this, PlayerActivity.class);
+                          i.putExtra("uri", it.uri);
+                          i.putExtra("name", it.name);
+                          i.putExtra("video", it.video);
+                          startActivity(i);
+                      }
+                  });
+                  list.setOnItemLongClickListener((p, v, pos, id) -> {
+                      if (topic == null && query().isEmpty()) return false;
+                      String u = shown.get(pos).uri;
+                      Set<String> f = favorites();
+                      boolean added = f.add(u);
+                      if (!added) f.remove(u);
+                      prefs.edit().putStringSet("fav", f).apply();
+                      Toast.makeText(this, added ? "পছন্দে যোগ হলো" : "পছন্দ থেকে বাদ", Toast.LENGTH_SHORT).show();
+                      show();
+                      return true;
+                  });
+                  load();
+              }
+
+              private String query() {
+                  return search.getText().toString().trim().toLowerCase();
+              }
+
+              private Set<String> favorites() {
+                  return new HashSet<>(prefs.getStringSet("fav", new HashSet<>()));
+              }
+
+              @Override
+              protected void onActivityResult(int req, int res, Intent data) {
+                  if (req == 1 && res == RESULT_OK && data != null) {
+                      Uri tree = data.getData();
+                      getContentResolver().takePersistableUriPermission(tree, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                      prefs.edit().putString("tree", tree.toString()).apply();
+                      topic = null;
+                      load();
+                  }
+              }
+
+              private void load() {
+                  String t = prefs.getString("tree", null);
+                  if (t == null) {
+                      title.setText("প্রথমে ফোল্ডার বাছাই করুন");
+                      return;
+                  }
+                  title.setText("লোড হচ্ছে...");
+                  new Thread(() -> {
+                      List<Item> found = new ArrayList<>();
+                      try {
+                          Uri tree = Uri.parse(t);
+                          scan(tree, DocumentsContract.getTreeDocumentId(tree), null, found);
+                      } catch (Exception e) {
+                          runOnUiThread(() -> Toast.makeText(this, "ফোল্ডার পড়া গেল না, আবার বাছাই করুন", Toast.LENGTH_LONG).show());
+                      }
+                      Collections.sort(found, (a, c) -> a.name.compareTo(c.name));
+                      runOnUiThread(() -> {
+                          all.clear();
+                          all.addAll(found);
+                          show();
+                      });
+                  }).start();
+              }
+
+              private void scan(Uri tree, String parent, String top, List<Item> out) {
+                  Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, parent);
+                  String[] cols = {
+                      DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                      DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                      DocumentsContract.Document.COLUMN_MIME_TYPE
+                  };
+                  try (Cursor c = getContentResolver().query(children, cols, null, null, null)) {
+                      while (c != null && c.moveToNext()) {
+                          String id = c.getString(0);
+                          String name = c.getString(1);
+                          String mime = c.getString(2);
+                          if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) {
+                              scan(tree, id, top == null ? name : top, out);
+                          } else if (mime != null && (mime.startsWith("audio/") || mime.startsWith("video/"))) {
+                              Item it = new Item();
+                              it.topic = top == null ? "অন্যান্য" : top;
+                              it.name = name;
+                              it.video = mime.startsWith("video/");
+                              it.uri = DocumentsContract.buildDocumentUriUsingTree(tree, id).toString();
+                              out.add(it);
+                          }
+                      }
+                  }
+              }
+
+              private void show() {
+                  rows.clear();
+                  shown.clear();
+                  String q = query();
+                  Set<String> fav = favorites();
+                  if (topic == null && q.isEmpty()) {
+                      title.setText("বিষয়সমূহ (মোট " + all.size() + " টি বক্তব্য)");
+                      TreeSet<String> topics = new TreeSet<>();
+                      for (Item it : all) topics.add(it.topic);
+                      if (!fav.isEmpty()) rows.add(FAV);
+                      rows.addAll(topics);
+                  } else {
+                      title.setText(q.isEmpty() ? topic : "খোঁজার ফলাফল");
+                      for (Item it : all) {
+                          boolean match = !q.isEmpty() ? it.name.toLowerCase().contains(q)
+                                  : FAV.equals(topic) ? fav.contains(it.uri) : it.topic.equals(topic);
+                          if (match) {
+                              shown.add(it);
+                              rows.add((fav.contains(it.uri) ? "\u2605 " : "") + (it.video ? "[ভিডিও] " : "[অডিও] ") + it.name);
+                          }
+                      }
+                  }
+                  adapter.notifyDataSetChanged();
+              }
+
+              @Override
+              public void onBackPressed() {
+                  if (!query().isEmpty()) search.setText("");
+                  else if (topic != null) {
+                      topic = null;
+                      show();
+                  } else super.onBackPressed();
+              }
+          }
+          ENDOFFILE
+          cat > app/src/main/java/com/my/waz/PlayerActivity.java <<'ENDOFFILE'
+          package com.my.waz;
+
+          import android.app.Activity;
+          import android.content.SharedPreferences;
+          import android.graphics.Color;
+          import android.media.MediaPlayer;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.os.PowerManager;
+          import android.view.Gravity;
+          import android.view.SurfaceHolder;
+          import android.view.SurfaceView;
+          import android.widget.*;
+
+          public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
+              private MediaPlayer mp;
+              private boolean ready = false;
+              private boolean video;
+              private String uri;
+              private SharedPreferences prefs;
+              private SeekBar bar;
+              private TextView time;
+              private Button play;
+              private FrameLayout stage;
+              private SurfaceView surface;
+              private final Handler handler = new Handler(Looper.getMainLooper());
+
+              private final Runnable tick = new Runnable() {
+                  public void run() {
+                      if (ready) {
+                          bar.setProgress(mp.getCurrentPosition());
+                          time.setText(fmt(mp.getCurrentPosition()) + " / " + fmt(mp.getDuration()));
+                          play.setText(mp.isPlaying() ? "থামান" : "চালান");
+                      }
+                      handler.postDelayed(this, 500);
+                  }
+              };
+
+              @Override
+              protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  prefs = getSharedPreferences("waz", MODE_PRIVATE);
+                  uri = getIntent().getStringExtra("uri");
+                  video = getIntent().getBooleanExtra("video", false);
+
+                  LinearLayout root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setPadding(24, 24, 24, 24);
+                  TextView name = new TextView(this);
+                  name.setText(getIntent().getStringExtra("name"));
+                  name.setTextSize(18);
+                  stage = new FrameLayout(this);
+                  surface = new SurfaceView(this);
+                  if (video) {
+                      stage.setBackgroundColor(Color.BLACK);
+                      stage.addView(surface, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER));
+                      surface.getHolder().addCallback(this);
+                  }
+                  bar = new SeekBar(this);
+                  time = new TextView(this);
+                  time.setGravity(Gravity.CENTER);
+                  LinearLayout buttons = new LinearLayout(this);
+                  Button back = new Button(this);
+                  back.setText("-10 সে.");
+                  play = new Button(this);
+                  play.setText("চালান");
+                  Button next = new Button(this);
+                  next.setText("+10 সে.");
+                  buttons.addView(back, new LinearLayout.LayoutParams(0, -2, 1));
+                  buttons.addView(play, new LinearLayout.LayoutParams(0, -2, 1));
+                  buttons.addView(next, new LinearLayout.LayoutParams(0, -2, 1));
+
+                  root.addView(name);
+                  root.addView(stage, new LinearLayout.LayoutParams(-1, 0, 1));
+                  root.addView(bar);
+                  root.addView(time);
+                  root.addView(buttons);
+                  setContentView(root);
+
+                  back.setOnClickListener(v -> skip(-10000));
+                  next.setOnClickListener(v -> skip(10000));
+                  play.setOnClickListener(v -> {
+                      if (!ready) return;
+                      if (mp.isPlaying()) mp.pause();
+                      else mp.start();
+                  });
+                  bar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+                      public void onProgressChanged(SeekBar s, int p, boolean user) {
+                          if (user && ready) mp.seekTo(p);
+                      }
+                      public void onStartTrackingTouch(SeekBar s) {}
+                      public void onStopTrackingTouch(SeekBar s) {}
+                  });
+
+                  mp = new MediaPlayer();
+                  mp.setWakeMode(getApplicationContext(), PowerManager.PARTIAL_WAKE_LOCK);
+                  mp.setOnPreparedListener(m -> {
+                      ready = true;
+                      bar.setMax(m.getDuration());
+                      int pos = prefs.getInt("pos:" + uri, 0);
+                      if (pos > 0 && pos < m.getDuration() - 5000) m.seekTo(pos);
+                      m.start();
+                  });
+                  mp.setOnCompletionListener(m -> prefs.edit().remove("pos:" + uri).apply());
+                  mp.setOnVideoSizeChangedListener((m, w, h) -> fit(w, h));
+                  mp.setOnErrorListener((m, what, extra) -> {
+                      ready = false;
+                      Toast.makeText(this, "ফাইলটি চালানো গেল না", Toast.LENGTH_LONG).show();
+                      return true;
+                  });
+                  try {
+                      mp.setDataSource(this, Uri.parse(uri));
+                      mp.prepareAsync();
+                  } catch (Exception e) {
+                      Toast.makeText(this, "ফাইলটি পাওয়া গেল না", Toast.LENGTH_LONG).show();
+                  }
+                  handler.post(tick);
+              }
+
+              private void fit(int w, int h) {
+                  int sw = stage.getWidth(), sh = stage.getHeight();
+                  if (w == 0 || h == 0 || sw == 0 || sh == 0) return;
+                  float scale = Math.min((float) sw / w, (float) sh / h);
+                  surface.setLayoutParams(new FrameLayout.LayoutParams((int) (w * scale), (int) (h * scale), Gravity.CENTER));
+              }
+
+              private void skip(int ms) {
+                  if (ready) mp.seekTo(Math.max(0, Math.min(mp.getDuration(), mp.getCurrentPosition() + ms)));
+              }
+
+              private static String fmt(int ms) {
+                  int s = ms / 1000;
+                  return String.format("%d:%02d:%02d", s / 3600, s / 60 % 60, s % 60);
+              }
+
+              private void save() {
+                  if (ready && mp.getCurrentPosition() > 0) {
+                      prefs.edit().putInt("pos:" + uri, mp.getCurrentPosition()).apply();
+                  }
+              }
+
+              public void surfaceCreated(SurfaceHolder h) {
+                  if (mp != null) mp.setDisplay(h);
+              }
+
+              public void surfaceChanged(SurfaceHolder h, int format, int w, int height) {
+                  if (mp != null && ready) stage.post(() -> {
+                      if (mp != null) fit(mp.getVideoWidth(), mp.getVideoHeight());
+                  });
+              }
+
+              public void surfaceDestroyed(SurfaceHolder h) {
+                  if (mp != null) mp.setDisplay(null);
+              }
+
+              @Override
+              protected void onStop() {
+                  super.onStop();
+                  save();
+                  if (video && ready && mp.isPlaying()) mp.pause();
+              }
+
+              @Override
+              protected void onDestroy() {
+                  handler.removeCallbacks(tick);
+                  save();
+                  ready = false;
+                  mp.release();
+                  mp = null;
+                  super.onDestroy();
+              }
+          }
+          ENDOFFILE
+      - name: Build
+        run: gradle assembleDebug --no-daemon
+      - name: Publish APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk WazApp.apk
+          gh release create "v${{ github.run_number }}" WazApp.apk --repo "${{ github.repository }}" --title "WazApp ${{ github.run_number }}" --notes "APK"
